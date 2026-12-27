@@ -68,9 +68,14 @@
   <button id="pauseBtn" disabled>Pause remote</button>
   <span id="remoteStatus" style="color:#999;font-size:.9rem">Remote: off</span>
 </div>
-<p class="hint" id="remoteHelp" style="display:none">
-  Tell your remote driver this code, then have them open the remote page and enter it:
-  <b id="remoteCode" style="font-size:1.4rem;letter-spacing:.15em;color:#eee"></b>
+<div class="row">
+  <button class="sm" id="pairBtn" disabled>Pair new device</button>
+  <button class="sm" id="forgetBtn">Forget all devices</button>
+  <span id="devCount" style="color:#999;font-size:.9rem"></span>
+</div>
+<p class="hint" id="pairHelp" style="display:none">
+  On the remote page, choose "Pair this device" and enter this code (valid 5 minutes, one use):
+  <b id="pairCode" style="font-size:1.4rem;letter-spacing:.15em;color:#eee"></b>
 </p>
 
 <pre id="log"></pre>
@@ -393,68 +398,162 @@ window.addEventListener('scroll', () => window.scrollTo(0, 0));
 document.addEventListener('click', e => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
 
 // ---- Remote driver (peer-to-peer over the internet via PeerJS) ----
-let peer = null, remoteConn = null;
+// Pairing: a one-time code gives the remote device a private token. After that the device
+// reconnects on its own with the token, as long as this page is open with remote enabled.
+let peer = null, remoteConn = null, pairPeer = null, pairTimer = null, wantRemote = false, retries = 0;
 const clamp = v => Math.max(-1, Math.min(1, Number(v) || 0));
-
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+};
+const randHex = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
+const devices = () => store.get('bb8Devices', []);
+function hostId() {
+  let id = store.get('bb8HostId', null);
+  if (!id) { id = 'bb8h-' + randHex(10); store.set('bb8HostId', id); }
+  return id;
+}
+function updateDevices() {
+  const n = devices().length;
+  $('devCount').textContent = n + ' paired device' + (n === 1 ? '' : 's');
+}
 function setRemoteStatus(t, ok) {
   $('remoteStatus').textContent = t;
   $('remoteStatus').style.color = ok ? '#4c4' : '#999';
 }
 
+function stopPairing() {
+  clearTimeout(pairTimer);
+  if (pairPeer) { try { pairPeer.destroy(); } catch (e) {} }
+  pairPeer = null;
+  $('pairHelp').style.display = 'none';
+  $('pairBtn').textContent = 'Pair new device';
+}
+
 function stopRemote() {
+  wantRemote = false;
+  store.set('bb8RemoteOn', false);
+  stopPairing();
   if (remoteConn) { try { remoteConn.close(); } catch (e) {} }
   if (peer) { try { peer.destroy(); } catch (e) {} }
   peer = remoteConn = remote = null;
   $('remoteBtn').textContent = 'Allow remote driver';
   $('pauseBtn').disabled = true;
-  $('remoteHelp').style.display = 'none';
+  $('pairBtn').disabled = true;
   setRemoteStatus('Remote: off', false);
 }
 
-function startRemote() {
-  if (typeof Peer === 'undefined') { log('Remote driving needs the PeerJS library, which did not load.'); return; }
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  const rnd = crypto.getRandomValues(new Uint8Array(6));
-  for (const r of rnd) code += alphabet[r % alphabet.length];
-  peer = new Peer('bb8-' + code);
-  setRemoteStatus('Remote: starting ...', false);
-  peer.on('open', () => {
-    $('remoteCode').textContent = code;
-    $('remoteHelp').style.display = '';
-    $('remoteBtn').textContent = 'Stop remote';
-    $('pauseBtn').disabled = false;
-    setRemoteStatus('Remote: waiting for driver', false);
-    log('Remote code: ' + code);
+function onRemoteConn(conn) {
+  conn.authed = false;
+  const kill = setTimeout(() => { if (!conn.authed) { try { conn.close(); } catch (e) {} } }, 8000);
+  const reject = msg => { try { conn.send({ t: msg }); } catch (e) {} setTimeout(() => { try { conn.close(); } catch (e) {} }, 300); };
+  conn.on('data', d => {
+    if (!d || typeof d !== 'object') return;
+    if (!conn.authed) {
+      if (d.t !== 'hello') return;
+      const dev = devices().find(x => x.token === d.token);
+      if (!dev) { log('Remote: unknown device rejected.'); return reject('denied'); }
+      if (remoteConn && remoteConn !== conn && remoteConn.open) {
+        if (remoteConn.token === d.token) { try { remoteConn.close(); } catch (e) {} }   // same device reconnecting
+        else return reject('busy');
+      }
+      conn.authed = true; conn.token = d.token; remoteConn = conn; clearTimeout(kill);
+      conn.send({ t: 'ok' });
+      setRemoteStatus('Remote: ' + dev.name + ' connected', true);
+      log('Remote driver connected: ' + dev.name);
+      return;
+    }
+    if (conn !== remoteConn) return;
+    if (d.t === 'in') {
+      remote = { x: clamp(d.x), y: clamp(d.y), rx: clamp(d.rx), boost: !!d.boost, t: performance.now() };
+    } else if (d.t === 'color' && !remotePaused) nextColor();
+    else if (d.t === 'stop') stopNow();
+    else if (d.t === 'aim' && !remotePaused) { resetAim(); aimOffset = 0; }
   });
-  peer.on('error', e => { log('Remote error: ' + errText(e)); setRemoteStatus('Remote error', false); });
-  peer.on('connection', conn => {
-    if (remoteConn && remoteConn.open) { conn.close(); return; }       // one driver at a time
-    remoteConn = conn;
-    conn.on('open', () => { setRemoteStatus('Remote: driver connected', true); log('Remote driver connected.'); });
-    conn.on('data', d => {
-      if (!d || typeof d !== 'object') return;
-      if (d.t === 'in') {
-        remote = { x: clamp(d.x), y: clamp(d.y), rx: clamp(d.rx), boost: !!d.boost, t: performance.now() };
-      } else if (d.t === 'color' && !remotePaused) nextColor();
-      else if (d.t === 'stop') stopNow();
-      else if (d.t === 'aim' && !remotePaused) { resetAim(); aimOffset = 0; }
-    });
-    conn.on('close', () => {
+  conn.on('close', () => {
+    clearTimeout(kill);
+    if (remoteConn === conn) {
       remote = null; remoteConn = null;
       stopNow();
       setRemoteStatus('Remote: waiting for driver', false);
       log('Remote driver left.');
+    }
+  });
+}
+
+function startRemote() {
+  if (typeof Peer === 'undefined') { log('Remote driving needs the PeerJS library, which did not load.'); return; }
+  wantRemote = true;
+  store.set('bb8RemoteOn', true);
+  peer = new Peer(hostId());
+  setRemoteStatus('Remote: starting ...', false);
+  peer.on('open', () => {
+    retries = 0;
+    $('remoteBtn').textContent = 'Stop remote';
+    $('pauseBtn').disabled = false;
+    $('pairBtn').disabled = false;
+    setRemoteStatus('Remote: waiting for driver', false);
+    log('Remote is on.');
+  });
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id' && wantRemote && retries < 10) {   // old session still registered
+      retries++;
+      log('Remote ID busy, retrying (' + retries + ') ...');
+      const p = peer; peer = null; try { p.destroy(); } catch (x) {}
+      setTimeout(() => { if (wantRemote && !peer) startRemote(); }, 3000);
+      return;
+    }
+    log('Remote error: ' + errText(e));
+    setRemoteStatus('Remote error', false);
+  });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });   // lost the matchmaking server
+  peer.on('connection', onRemoteConn);
+}
+
+function startPairing() {
+  if (!peer) return;
+  stopPairing();
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (const r of crypto.getRandomValues(new Uint8Array(6))) code += alphabet[r % alphabet.length];
+  pairPeer = new Peer('bb8p-' + code);
+  pairPeer.on('open', () => {
+    $('pairCode').textContent = code;
+    $('pairHelp').style.display = '';
+    $('pairBtn').textContent = 'Cancel pairing';
+    pairTimer = setTimeout(() => { log('Pairing code expired.'); stopPairing(); }, 5 * 60 * 1000);
+  });
+  pairPeer.on('error', e => { log('Pairing error: ' + errText(e)); stopPairing(); });
+  pairPeer.on('connection', conn => {
+    conn.on('data', d => {
+      if (!d || d.t !== 'pair') return;
+      const token = randHex(24);
+      const name = String(d.name || 'Driver').slice(0, 30);
+      const list = devices(); list.push({ token, name, added: Date.now() });
+      store.set('bb8Devices', list);
+      conn.send({ t: 'paired', hostId: hostId(), token });
+      log('Paired new device: ' + name);
+      updateDevices();
+      setTimeout(stopPairing, 1500);
     });
   });
 }
 
-$('remoteBtn').onclick = () => { if (peer) stopRemote(); else startRemote(); };
+$('remoteBtn').onclick = () => { if (peer || wantRemote) stopRemote(); else startRemote(); };
+$('pairBtn').onclick = () => { if (pairPeer) stopPairing(); else startPairing(); };
+$('forgetBtn').onclick = () => {
+  store.set('bb8Devices', []);
+  if (remoteConn) { try { remoteConn.close(); } catch (e) {} }
+  updateDevices();
+  log('All paired devices forgotten.');
+};
 $('pauseBtn').onclick = () => {
   remotePaused = !remotePaused;
   $('pauseBtn').textContent = remotePaused ? 'Resume remote' : 'Pause remote';
   if (remotePaused) stopNow();
 };
+updateDevices();
+if (store.get('bb8RemoteOn', false)) startRemote();   // come back on after a page reload
 
 setInterval(tick, 50);
 window.addEventListener('gamepadconnected', e => log('Controller: ' + e.gamepad.id));
