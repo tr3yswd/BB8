@@ -106,7 +106,10 @@ function send(pkt, droppable = false) {
   pending++;
   chain = chain.then(async () => {
     try {
-      if (apiChar.writeValueWithoutResponse) await apiChar.writeValueWithoutResponse(pkt);
+      // Old (1.x) protocol needs write-with-response; v2 is fine without.
+      const withResp = proto === 'old' && apiChar.properties.write;
+      if (withResp) await (apiChar.writeValueWithResponse ? apiChar.writeValueWithResponse(pkt) : apiChar.writeValue(pkt));
+      else if (apiChar.writeValueWithoutResponse) await apiChar.writeValueWithoutResponse(pkt);
       else await apiChar.writeValue(pkt);
     } catch (e) { log('write error: ' + e.message); }
   }).finally(() => pending--);
@@ -176,15 +179,16 @@ async function connect() {
       const props = ch.properties;
       log(label + ': props write=' + props.write + ' noresp=' + props.writeWithoutResponse);
       const attempts = [];
-      if (props.writeWithoutResponse) attempts.push(['no-response', v => ch.writeValueWithoutResponse(v)]);
+      // Sphero 1.x robots expect writes WITH response; fall back to without.
       if (props.write) attempts.push(['with-response', v => ch.writeValueWithResponse ? ch.writeValueWithResponse(v) : ch.writeValue(v)]);
+      if (props.writeWithoutResponse) attempts.push(['no-response', v => ch.writeValueWithoutResponse(v)]);
       for (const [mode, fn] of attempts) {
         try { await fn(value); log(label + ': ok (' + mode + ')'); return true; }
         catch (e) { log(label + ': ' + mode + ' failed: ' + errText(e)); }
       }
       return false;
     };
-    await put(radio, OLD_DOS, handshake, 'anti-dos');
+    await put(radio, OLD_DOS, new TextEncoder().encode('011i3'), 'anti-dos');
     await put(radio, OLD_TXPWR, new Uint8Array([7]), 'tx-power');
     await put(radio, OLD_WAKE, new Uint8Array([1]), 'wake');
     apiChar = await ctrl.getCharacteristic(OLD_CMD);
