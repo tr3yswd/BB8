@@ -95,7 +95,7 @@ let prevButtons = [];
 
 // video state
 let sources = { host: false, phone: false };
-let wantSrc = 'none', phoneId = null, myStream = null, myCall = null;
+let wantSrc = 'none', phoneId = null, myStream = null, myCall = null, myPhoneCall = null;
 
 function setStatus(t, ok) { $('status').textContent = t; $('status').className = ok ? 'ok' : ''; }
 function refreshUI() {
@@ -142,11 +142,18 @@ function callHost() {
   if (myCall) { try { myCall.close(); } catch (e) {} }
   myCall = peer.call(pairing.hostId, myStream);
 }
+// My face also goes to the camera phone's screen, whenever a camera phone is connected.
+function callPhone() {
+  if (myPhoneCall) { try { myPhoneCall.close(); } catch (e) {} myPhoneCall = null; }
+  if (!(peer && authed && myStream && phoneId)) return;
+  myPhoneCall = peer.call(phoneId, myStream);
+}
 async function toggleMyCam() {
   if (myStream) {
     myStream.getTracks().forEach(t => t.stop());
     myStream = null;
     if (myCall) { try { myCall.close(); } catch (e) {} myCall = null; }
+    callPhone();   // closes the phone call (no stream any more)
     renderVideoButtons();
     return;
   }
@@ -159,6 +166,7 @@ async function toggleMyCam() {
   } catch (e) { log('Camera: ' + errText(e)); return; }
   renderVideoButtons();
   callHost();
+  callPhone();
 }
 $('myCam').onclick = toggleMyCam;
 
@@ -167,7 +175,7 @@ function teardown() {
   clearTimeout(retryTimer);
   authed = false;
   sources = { host: false, phone: false };
-  myCall = null;
+  myCall = null; myPhoneCall = null; phoneId = null;
   if (conn) { try { conn.close(); } catch (e) {} }
   if (peer) { try { peer.destroy(); } catch (e) {} }
   conn = peer = null;
@@ -219,9 +227,14 @@ function openLink() {
         renderVideoButtons();
         send({ t: 'want', src: wantSrc });
         callHost();
+        callPhone();
       } else if (d.t === 'sources') {
         sources = { host: !!d.host, phone: !!d.phone };
+        const newId = d.phoneId ? String(d.phoneId) : null;
+        const changed = newId !== phoneId;
+        phoneId = newId;
         renderVideoButtons();
+        if (changed) callPhone();
       } else if (d.t === 'phoneId') {
         phoneId = String(d.peerId || '');
       } else if (d.t === 'denied') {

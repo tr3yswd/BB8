@@ -18,7 +18,9 @@
   button:disabled { opacity:.4; }
   #status { padding:4px 12px; border-radius:999px; background:#333; font-size:.9rem; }
   #status.ok { background:#1d6b3a; }
-  #preview { width:100%; border-radius:12px; background:#000; max-height:50vh; }
+  #preview { width:100%; border-radius:12px; background:#000; max-height:25vh; }
+  #faceBox { display:none; margin-bottom:12px; }
+  #faceVideo { width:100%; border-radius:12px; background:#000; max-height:55vh; }
   p.hint { color:#999; font-size:.85rem; line-height:1.4; }
   pre { background:#000; border:1px solid #333; border-radius:8px; padding:10px; height:110px; overflow:auto; font-size:.8rem; white-space:pre-wrap; }
 </style>
@@ -35,6 +37,10 @@
 <div class="row">
   <button id="camBtn" disabled>Start camera</button>
   <span id="camInfo" style="color:#999;font-size:.9rem">Camera off</span>
+</div>
+<div id="faceBox">
+  <video id="faceVideo" autoplay playsinline></video>
+  <div class="hint" id="faceInfo"></div>
 </div>
 <video id="preview" autoplay playsinline muted></video>
 <p class="hint" id="pairedInfo"></p>
@@ -63,6 +69,37 @@ const errText = e => e ? ((e.type || e.name || '') + ' ' + (e.message || '')).tr
 let pairing = store.get('bb8CameraPairing', null);   // { hostId, token }
 let peer = null, conn = null, authed = false, want = false, retryTimer = null;
 let stream = null, outCall = null, wakeLock = null;
+let driverId = null, pendingCalls = [];
+
+function hideFace() { $('faceBox').style.display = 'none'; $('faceVideo').srcObject = null; }
+function acceptFace(call) {
+  call.answer();
+  call.on('stream', st => {
+    const v = $('faceVideo');
+    v.srcObject = st;
+    $('faceBox').style.display = '';
+    $('faceInfo').textContent = 'Remote driver';
+    v.play().catch(() => { v.muted = true; v.play().catch(() => {}); $('faceInfo').textContent = 'Remote driver (tap the video for sound)'; });
+  });
+  call.on('close', hideFace);
+}
+$('faceVideo').onclick = () => { $('faceVideo').muted = false; try { $('faceVideo').play(); } catch (e) {} };
+// A call can arrive a moment before the robot tells us who the driver is: hold it briefly.
+function handleCall(call) {
+  if (driverId && call.peer === driverId) { acceptFace(call); return; }
+  pendingCalls.push(call);
+  setTimeout(() => {
+    const i = pendingCalls.indexOf(call);
+    if (i >= 0) { pendingCalls.splice(i, 1); try { call.close(); } catch (e) {} }
+  }, 4000);
+}
+function setDriver(id) {
+  driverId = id ? String(id) : null;
+  if (!driverId) hideFace();
+  for (const call of pendingCalls.slice()) {
+    if (call.peer === driverId) { pendingCalls.splice(pendingCalls.indexOf(call), 1); acceptFace(call); }
+  }
+}
 
 function setStatus(t, ok) { $('status').textContent = t; $('status').className = ok ? 'ok' : ''; }
 function refreshUI() {
@@ -107,7 +144,7 @@ $('camBtn').onclick = toggleCamera;
 function teardown() {
   clearTimeout(retryTimer);
   authed = false;
-  outCall = null;
+  outCall = null; driverId = null; pendingCalls = []; hideFace();
   if (conn) { try { conn.close(); } catch (e) {} }
   if (peer) { try { peer.destroy(); } catch (e) {} }
   conn = peer = null;
@@ -133,6 +170,7 @@ function openLink() {
     scheduleRetry();
   });
   p.on('disconnected', () => { if (p === peer && conn && conn.open) { try { p.reconnect(); } catch (x) {} } });
+  p.on('call', call => { if (p === peer) handleCall(call); });
   p.on('open', () => {
     if (p !== peer) return;
     const c = conn = p.connect(pairing.hostId, { reliable: true });
@@ -148,6 +186,8 @@ function openLink() {
         const call = outCall = p.call(String(d.to), stream);
         call.on('close', () => { if (outCall === call) outCall = null; });
         log('Streaming to viewer.');
+      } else if (d.t === 'driver') {
+        setDriver(d.peerId);
       } else if (d.t === 'unstream') {
         stopOutCall(); log('Stopped streaming.');
       } else if (d.t === 'denied') {

@@ -455,7 +455,12 @@ function stopRemote() {
 let hostStream = null, hostCall = null, cameraConn = null, want = 'none', phoneTo = null;
 const sendTo = (c, o) => { try { if (c && c.open) c.send(o); } catch (e) {} };
 function announceSources() {
-  sendTo(remoteConn, { t: 'sources', host: !!hostStream, phone: !!(cameraConn && cameraConn.live) });
+  sendTo(remoteConn, { t: 'sources', host: !!hostStream, phone: !!(cameraConn && cameraConn.live),
+                       phoneId: cameraConn ? cameraConn.peer : null });
+}
+// Tell the camera phone who the current driver is, so it only accepts his face video.
+function sendDriverToCamera() {
+  sendTo(cameraConn, { t: 'driver', peerId: remoteConn && remoteConn.open ? remoteConn.peer : null });
 }
 function hideFace() { $('facePanel').style.display = 'none'; $('faceVideo').srcObject = null; }
 
@@ -523,6 +528,8 @@ function onRemoteConn(conn) {
         if (cameraConn && cameraConn !== conn) { const old = cameraConn; cameraConn = null; phoneTo = null; try { old.close(); } catch (e) {} }
         conn.authed = true; conn.role = 'camera'; conn.token = d.token; conn.live = false; cameraConn = conn; clearTimeout(kill);
         conn.send({ t: 'ok' });
+        sendDriverToCamera();
+        announceSources();
         log('Camera phone connected: ' + dev.name);
         return;
       }
@@ -534,6 +541,7 @@ function onRemoteConn(conn) {
       want = 'none'; phoneTo = null;
       conn.send({ t: 'ok' });
       announceSources();
+      sendDriverToCamera();
       setRemoteStatus('Remote: ' + dev.name + ' connected', true);
       log('Remote driver connected: ' + dev.name);
       return;
@@ -560,7 +568,7 @@ function onRemoteConn(conn) {
     if (remoteConn === conn) {
       remote = null; remoteConn = null; want = 'none';
       stopNow();
-      applyWant(); hideFace();
+      applyWant(); hideFace(); sendDriverToCamera();
       setRemoteStatus('Remote: waiting for driver', false);
       log('Remote driver left.');
     }
