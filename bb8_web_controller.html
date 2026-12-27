@@ -21,6 +21,7 @@
   .stick i { position:absolute; width:32px; height:32px; border-radius:50%; background:#c94a8a; left:64px; top:64px; pointer-events:none; }
   button.sm { padding:10px 16px; font-size:.95rem; background:#2d6f99; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
   button.on { background:#c94a8a; }
+  input[type=color] { width:64px; height:44px; padding:2px; border:1px solid #444; border-radius:10px; background:#222; }
   #swatch { width:28px; height:28px; border-radius:50%; background:#fff; border:2px solid #555; }
   pre { background:#000; border:1px solid #333; border-radius:8px; padding:10px; height:150px; overflow:auto; font-size:.8rem; white-space:pre-wrap; }
   p.hint { color:#999; font-size:.85rem; line-height:1.4; }
@@ -48,6 +49,13 @@
 <div class="row">
   <button class="stop" id="stop" disabled>Stop</button>
   <button id="test" disabled>Test robot</button>
+</div>
+
+<div class="row">
+  <label style="display:flex;align-items:center;gap:8px;color:#bbb;font-size:.9rem">
+    BB-8 color <input type="color" id="colorPick" value="#00ff00" aria-label="BB-8 color">
+  </label>
+  <button class="sm" id="colorOff">Light off</button>
 </div>
 
 <div class="row">
@@ -332,6 +340,7 @@ $('tBoost').onclick = () => {
 function nextColor() {
   colorIdx = (colorIdx + 1) % COLORS.length; setColor(COLORS[colorIdx]);
   $('swatch').style.background = `rgb(${COLORS[colorIdx]})`;
+  $('colorPick').value = rgb2hex(COLORS[colorIdx]);
 }
 
 function tick() {
@@ -587,6 +596,10 @@ function onRemoteConn(conn) {
     } else if (d.t === 'color' && !remotePaused) nextColor();
     else if (d.t === 'stop') stopNow();
     else if (d.t === 'aim' && !remotePaused) { resetAim(); aimOffset = 0; }
+    else if (d.t === 'rgb' && !remotePaused) {
+      const c = [d.r, d.g, d.b].map(v => Math.max(0, Math.min(255, Math.round(Number(v) || 0))));
+      applyColor(c); $('colorPick').value = rgb2hex(c);
+    }
     else if (d.t === 'want') { want = (d.src === 'host' || d.src === 'phone') ? d.src : 'none'; applyWant(); }
   });
   conn.on('close', () => {
@@ -701,6 +714,21 @@ $('pauseBtn').onclick = () => {
 };
 updateDevices();
 if (store.get('bb8RemoteOn', false)) startRemote();   // come back on after a page reload
+
+// ---- Color picker (sends at most about 8 updates a second while you drag) ----
+const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) || 0);
+const rgb2hex = c => '#' + c.map(v => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0')).join('');
+let pickTimer = null, pickLatest = null;
+function applyColor(rgb) {
+  pickLatest = rgb;
+  $('swatch').style.background = `rgb(${rgb})`;
+  if (pickTimer) return;
+  pickTimer = setTimeout(() => { pickTimer = null; if (pickLatest) setColor(pickLatest); }, 120);
+}
+$('colorPick').addEventListener('input', e => applyColor(hex2rgb(e.target.value)));
+$('colorPick').addEventListener('change', e => { const c = hex2rgb(e.target.value); $('swatch').style.background = `rgb(${c})`; setColor(c); });
+$('colorOff').onclick = () => { $('colorPick').value = '#000000'; applyColor([0, 0, 0]); };
+$('colorPick').value = rgb2hex(COLORS[colorIdx]);
 
 setInterval(tick, 50);
 window.addEventListener('gamepadconnected', e => log('Controller: ' + e.gamepad.id));
