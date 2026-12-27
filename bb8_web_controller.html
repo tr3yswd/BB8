@@ -77,6 +77,7 @@ const COLORS = [[255,0,0],[255,128,0],[255,255,0],[0,255,0],[0,128,255],[160,0,2
 
 const $ = id => document.getElementById(id);
 const logEl = $('log');
+function errText(e) { return e ? ((e.name || '') + ' ' + (e.message || String(e))).trim() : 'unknown'; }
 function log(msg) { logEl.textContent += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
 
 let device = null, apiChar = null, seq = 0;
@@ -166,10 +167,27 @@ async function connect() {
     if (!radio || !ctrl) throw new Error('No known Sphero service found on this robot.');
     proto = 'old';
     log('Protocol: old (1.x)');
-    await (await radio.getCharacteristic(OLD_DOS)).writeValue(handshake);
-    await (await radio.getCharacteristic(OLD_TXPWR)).writeValue(new Uint8Array([7]));
-    await (await radio.getCharacteristic(OLD_WAKE)).writeValue(new Uint8Array([1]));
+    // Try each setup step on its own, with and without write response, and keep going on failure.
+    const put = async (svc, uuid, value, label) => {
+      let ch;
+      try { ch = await svc.getCharacteristic(uuid); }
+      catch (e) { log(label + ': characteristic not found (' + errText(e) + ')'); return false; }
+      const props = ch.properties;
+      log(label + ': props write=' + props.write + ' noresp=' + props.writeWithoutResponse);
+      const attempts = [];
+      if (props.writeWithoutResponse) attempts.push(['no-response', v => ch.writeValueWithoutResponse(v)]);
+      if (props.write) attempts.push(['with-response', v => ch.writeValueWithResponse ? ch.writeValueWithResponse(v) : ch.writeValue(v)]);
+      for (const [mode, fn] of attempts) {
+        try { await fn(value); log(label + ': ok (' + mode + ')'); return true; }
+        catch (e) { log(label + ': ' + mode + ' failed: ' + errText(e)); }
+      }
+      return false;
+    };
+    await put(radio, OLD_DOS, handshake, 'anti-dos');
+    await put(radio, OLD_TXPWR, new Uint8Array([7]), 'tx-power');
+    await put(radio, OLD_WAKE, new Uint8Array([1]), 'wake');
     apiChar = await ctrl.getCharacteristic(OLD_CMD);
+    log('command char props write=' + apiChar.properties.write + ' noresp=' + apiChar.properties.writeWithoutResponse);
   }
   log('Services ready.');
 
@@ -200,7 +218,7 @@ $('connect').onclick = async () => {
     if (device && device.gatt.connected) { stopNow(); device.gatt.disconnect(); }
     else await connect();
   } catch (e) {
-    log('Error: ' + (e && (e.name || '') + ' ' + (e.message || String(e))));
+    log('Error: ' + errText(e));
     log('(Sphero app closed? BB-8 awake on its cradle?)');
   }
 };
