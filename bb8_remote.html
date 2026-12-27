@@ -109,7 +109,15 @@ function openLink() {
   p.on('error', e => {
     if (p !== peer) return;
     log('Link: ' + errText(e));
+    // A live driving link survives matchmaking-server blips: just reconnect to the server quietly.
+    if (conn && conn.open && authed) {
+      try { if (p.disconnected && !p.destroyed) p.reconnect(); } catch (x) {}
+      return;
+    }
     scheduleRetry();
+  });
+  p.on('disconnected', () => {
+    if (p === peer && conn && conn.open) { try { p.reconnect(); } catch (x) {} }
   });
   p.on('open', () => {
     if (p !== peer) return;
