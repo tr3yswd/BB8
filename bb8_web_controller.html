@@ -59,6 +59,15 @@ const SVC_DOS   = '00020001-574f-4f20-5370-6865726f2121';
 const CHR_API   = '00010002-574f-4f20-5370-6865726f2121';
 const CHR_DOS   = '00020005-574f-4f20-5370-6865726f2121';
 
+// ---- Older Sphero 1.x protocol (original BB-8 / Ollie style) ----
+const OLD_RADIO = '22bb746f-2bb0-7554-2d6f-726568705327';
+const OLD_CTRL  = '22bb746f-2ba0-7554-2d6f-726568705327';
+const OLD_DOS   = '22bb746f-2bbd-7554-2d6f-726568705327';
+const OLD_TXPWR = '22bb746f-2bb2-7554-2d6f-726568705327';
+const OLD_WAKE  = '22bb746f-2bbf-7554-2d6f-726568705327';
+const OLD_CMD   = '22bb746f-2ba1-7554-2d6f-726568705327';
+let proto = 'v2';
+
 const DID_POWER = 0x13, CID_WAKE = 0x0D;
 const DID_DRIVE = 0x16, CID_RESET_YAW = 0x06, CID_DRIVE_HEADING = 0x07;
 const DID_IO    = 0x1A, CID_SET_LEDS_32 = 0x0E;
@@ -101,37 +110,71 @@ function send(pkt, droppable = false) {
   }).finally(() => pending--);
 }
 
-const drive = (speed, heading, droppable = true) =>
-  send(buildPacket(DID_DRIVE, CID_DRIVE_HEADING, [speed & 0xFF, (heading >> 8) & 0xFF, heading & 0xFF, 0]), droppable);
-const setColor = ([r, g, b]) =>
-  send(buildPacket(DID_IO, CID_SET_LEDS_32, [0, 0, 0, 0x07, r, g, b]));   // mask bits 0-2 = main RGB
-const resetAim = () => send(buildPacket(DID_DRIVE, CID_RESET_YAW));
-const wake = () => send(buildPacket(DID_POWER, CID_WAKE));
+// Old-protocol packet: FF FE DID CID SEQ DLEN data... CHK  (no escaping)
+function buildOld(did, cid, data = []) {
+  seq = (seq + 1) & 0xFF;
+  const body = [did, cid, seq, data.length + 1, ...data];
+  const sum = body.reduce((a, b) => a + b, 0);
+  return new Uint8Array([0xFF, 0xFE, ...body, ~sum & 0xFF]);
+}
+
+const drive = (speed, heading, droppable = true) => {
+  if (proto === 'old')
+    send(buildOld(0x02, 0x30, [speed & 0xFF, (heading >> 8) & 0xFF, heading & 0xFF, speed > 0 ? 1 : 0]), droppable);
+  else
+    send(buildPacket(DID_DRIVE, CID_DRIVE_HEADING, [speed & 0xFF, (heading >> 8) & 0xFF, heading & 0xFF, 0]), droppable);
+};
+const setColor = ([r, g, b]) => {
+  if (proto === 'old') send(buildOld(0x02, 0x20, [r, g, b, 0]));
+  else send(buildPacket(DID_IO, CID_SET_LEDS_32, [0, 0, 0, 0x07, r, g, b]));   // mask bits 0-2 = main RGB
+};
+const resetAim = () => {
+  if (proto === 'old') send(buildOld(0x02, 0x01, [0, 0]));   // set heading 0
+  else send(buildPacket(DID_DRIVE, CID_RESET_YAW));
+};
+const wake = () => { if (proto === 'v2') send(buildPacket(DID_POWER, CID_WAKE)); };
 
 // ---- connection ----
 async function connect() {
   const name = $('name').value.trim();
   const filter = name ? { name } : { namePrefix: 'BB-' };
+  log('Picking device ...');
   device = await navigator.bluetooth.requestDevice({
     filters: [filter],
-    optionalServices: [SVC_API, SVC_DOS],
+    optionalServices: [SVC_API, SVC_DOS, OLD_RADIO, OLD_CTRL],
   });
   device.addEventListener('gattserverdisconnected', onDisconnect);
   log('Connecting to ' + device.name + ' ...');
   const server = await device.gatt.connect();
+  log('GATT connected. Looking for services ...');
 
-  // Anti-DoS handshake unlocks the robot.
-  const dosSvc = await server.getPrimaryService(SVC_DOS);
-  const dosChr = await dosSvc.getCharacteristic(CHR_DOS);
-  await dosChr.writeValue(new TextEncoder().encode('usetheforce...band'));
+  const tryService = async uuid => { try { return await server.getPrimaryService(uuid); } catch (e) { return null; } };
+  const handshake = new TextEncoder().encode('usetheforce...band');
 
-  const apiSvc = await server.getPrimaryService(SVC_API);
-  apiChar = await apiSvc.getCharacteristic(CHR_API);
-  await apiChar.startNotifications();
-  apiChar.addEventListener('characteristicvaluechanged', () => {});
+  const dosSvc = await tryService(SVC_DOS);
+  if (dosSvc) {
+    proto = 'v2';
+    log('Protocol: v2');
+    const dosChr = await dosSvc.getCharacteristic(CHR_DOS);
+    await dosChr.writeValue(handshake);
+    const apiSvc = await server.getPrimaryService(SVC_API);
+    apiChar = await apiSvc.getCharacteristic(CHR_API);
+    await apiChar.startNotifications();
+  } else {
+    const radio = await tryService(OLD_RADIO);
+    const ctrl = await tryService(OLD_CTRL);
+    if (!radio || !ctrl) throw new Error('No known Sphero service found on this robot.');
+    proto = 'old';
+    log('Protocol: old (1.x)');
+    await (await radio.getCharacteristic(OLD_DOS)).writeValue(handshake);
+    await (await radio.getCharacteristic(OLD_TXPWR)).writeValue(new Uint8Array([7]));
+    await (await radio.getCharacteristic(OLD_WAKE)).writeValue(new Uint8Array([1]));
+    apiChar = await ctrl.getCharacteristic(OLD_CMD);
+  }
+  log('Services ready.');
 
   wake();
-  setTimeout(() => { setColor(COLORS[colorIdx]); resetAim(); }, 300);
+  setTimeout(() => { setColor(COLORS[colorIdx]); resetAim(); }, 500);
   $('status').textContent = 'Connected: ' + device.name;
   $('status').className = 'ok';
   $('connect').textContent = 'Disconnect';
@@ -156,7 +199,10 @@ $('connect').onclick = async () => {
   try {
     if (device && device.gatt.connected) { stopNow(); device.gatt.disconnect(); }
     else await connect();
-  } catch (e) { log('Error: ' + e.message); }
+  } catch (e) {
+    log('Error: ' + (e && (e.name || '') + ' ' + (e.message || String(e))));
+    log('(Sphero app closed? BB-8 awake on its cradle?)');
+  }
 };
 
 // ---- control loop ----
