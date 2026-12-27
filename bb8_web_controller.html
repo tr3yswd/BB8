@@ -43,6 +43,7 @@
 
 <div class="row">
   <button class="stop" id="stop" disabled>Stop</button>
+  <button id="test" disabled>Test robot</button>
 </div>
 
 <p class="hint">
@@ -116,7 +117,7 @@ function buildOld(did, cid, data = []) {
   seq = (seq + 1) & 0xFF;
   const body = [did, cid, seq, data.length + 1, ...data];
   const sum = body.reduce((a, b) => a + b, 0);
-  return new Uint8Array([0xFF, 0xFE, ...body, ~sum & 0xFF]);
+  return new Uint8Array([0xFF, 0xFF, ...body, ~sum & 0xFF]);   // 0xFF = ask for a response
 }
 
 const drive = (speed, heading, droppable = true) => {
@@ -188,6 +189,18 @@ async function connect() {
     await put(radio, OLD_WAKE, new Uint8Array([1]), 'wake');
     apiChar = await ctrl.getCharacteristic(OLD_CMD);
     log('command char props write=' + apiChar.properties.write + ' noresp=' + apiChar.properties.writeWithoutResponse);
+    try {
+      const respChr = await ctrl.getCharacteristic('22bb746f-2ba6-7554-2d6f-726568705327');
+      await respChr.startNotifications();
+      let shown = 0;
+      respChr.addEventListener('characteristicvaluechanged', ev => {
+        if (shown++ < 12) {
+          const b = new Uint8Array(ev.target.value.buffer);
+          log('reply: ' + [...b].map(x => x.toString(16).padStart(2, '0')).join(' '));
+        }
+      });
+      log('Listening for replies.');
+    } catch (e) { log('No reply channel: ' + errText(e)); }
   }
   log('Services ready.');
 
@@ -197,6 +210,7 @@ async function connect() {
   $('status').className = 'ok';
   $('connect').textContent = 'Disconnect';
   $('stop').disabled = false;
+  $('test').disabled = false;
   log('Connected.');
 }
 
@@ -206,6 +220,7 @@ function onDisconnect() {
   $('status').className = '';
   $('connect').textContent = 'Connect';
   $('stop').disabled = true;
+  $('test').disabled = true;
   log('Disconnected.');
 }
 
@@ -229,6 +244,13 @@ let colorIdx = 3, aimOffset = 0, lastCmd = '', lastSent = 0, prevButtons = [];
 function stopNow() { drive(0, lastHeading, false); lastCmd = ''; }
 let lastHeading = 0;
 $('stop').onclick = stopNow;
+$('test').onclick = () => {
+  log('Test: ping, then red, then blue ...');
+  if (proto === 'old') send(buildOld(0x00, 0x01));          // ping: robot should reply
+  setColor([255, 0, 0]);
+  setTimeout(() => setColor([0, 0, 255]), 800);
+  setTimeout(() => setColor(COLORS[colorIdx]), 1600);
+};
 
 function getPad() {
   for (const g of navigator.getGamepads ? navigator.getGamepads() : []) if (g) return g;
