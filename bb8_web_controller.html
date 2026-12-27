@@ -73,6 +73,14 @@
   <button class="sm" id="forgetBtn">Forget all devices</button>
   <span id="devCount" style="color:#999;font-size:.9rem"></span>
 </div>
+<div class="row">
+  <button class="sm" id="hostCamBtn">Share iPad camera</button>
+  <span id="camInfo" style="color:#999;font-size:.9rem">Camera off</span>
+</div>
+<div id="facePanel" style="display:none;margin-bottom:12px">
+  <video id="faceVideo" autoplay playsinline style="width:100%;max-width:320px;border-radius:12px;background:#000"></video>
+  <div class="hint" id="faceName"></div>
+</div>
 <p class="hint" id="pairHelp" style="display:none">
   On the remote page, choose "Pair this device" and enter this code (valid 5 minutes, one use):
   <b id="pairCode" style="font-size:1.4rem;letter-spacing:.15em;color:#eee"></b>
@@ -443,6 +451,63 @@ function stopRemote() {
   setRemoteStatus('Remote: off', false);
 }
 
+// ---- Video: iPad camera, camera phone, and the remote driver's face ----
+let hostStream = null, hostCall = null, cameraConn = null, want = 'none', phoneTo = null;
+const sendTo = (c, o) => { try { if (c && c.open) c.send(o); } catch (e) {} };
+function announceSources() {
+  sendTo(remoteConn, { t: 'sources', host: !!hostStream, phone: !!(cameraConn && cameraConn.live) });
+}
+function hideFace() { $('facePanel').style.display = 'none'; $('faceVideo').srcObject = null; }
+
+// Make the running calls match what the driver asked to watch ('host', 'phone' or 'none').
+function applyWant() {
+  const driver = remoteConn && remoteConn.open ? remoteConn : null;
+  if (!peer) { hostCall = null; return; }
+  // iPad camera -> driver
+  if (hostCall && !(want === 'host' && hostStream && driver && hostCall.peer === driver.peer)) {
+    try { hostCall.close(); } catch (e) {}
+    hostCall = null;
+  }
+  if (want === 'host' && hostStream && driver && !hostCall) {
+    const c = hostCall = peer.call(driver.peer, hostStream);
+    c.on('close', () => { if (hostCall === c) hostCall = null; });
+  }
+  // camera phone -> driver (the phone makes the call; we just tell both sides)
+  if (want === 'phone' && driver && cameraConn && cameraConn.live) {
+    if (phoneTo !== driver.peer) {
+      phoneTo = driver.peer;
+      sendTo(driver, { t: 'phoneId', peerId: cameraConn.peer });
+      const to = phoneTo, cam = cameraConn;
+      setTimeout(() => sendTo(cam, { t: 'stream', to }), 400);   // let the driver learn the phone's id first
+    }
+  } else if (phoneTo) {
+    phoneTo = null;
+    sendTo(cameraConn, { t: 'unstream' });
+  }
+}
+
+async function toggleHostCam() {
+  if (hostStream) {
+    hostStream.getTracks().forEach(t => t.stop());
+    hostStream = null;
+    $('hostCamBtn').textContent = 'Share iPad camera';
+    $('camInfo').textContent = 'Camera off';
+    applyWant(); announceSources();
+    return;
+  }
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { log('This browser cannot use the camera.'); return; }
+  try {
+    hostStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
+      audio: { echoCancellation: true },
+    });
+  } catch (e) { log('Camera: ' + errText(e)); return; }
+  $('hostCamBtn').textContent = 'Stop iPad camera';
+  $('camInfo').textContent = 'Camera on (back camera)';
+  applyWant(); announceSources();
+}
+$('hostCamBtn').onclick = toggleHostCam;
+
 function onRemoteConn(conn) {
   conn.authed = false;
   const kill = setTimeout(() => { if (!conn.authed) { try { conn.close(); } catch (e) {} } }, 8000);
@@ -453,14 +518,28 @@ function onRemoteConn(conn) {
       if (d.t !== 'hello') return;
       const dev = devices().find(x => x.token === d.token);
       if (!dev) { log('Remote: unknown device rejected.'); return reject('denied'); }
+      conn.devName = dev.name;
+      if (d.role === 'camera') {                       // a spare phone acting as camera
+        if (cameraConn && cameraConn !== conn) { const old = cameraConn; cameraConn = null; phoneTo = null; try { old.close(); } catch (e) {} }
+        conn.authed = true; conn.role = 'camera'; conn.token = d.token; conn.live = false; cameraConn = conn; clearTimeout(kill);
+        conn.send({ t: 'ok' });
+        log('Camera phone connected: ' + dev.name);
+        return;
+      }
       if (remoteConn && remoteConn !== conn && remoteConn.open) {
         if (remoteConn.token === d.token) { try { remoteConn.close(); } catch (e) {} }   // same device reconnecting
         else return reject('busy');
       }
-      conn.authed = true; conn.token = d.token; remoteConn = conn; clearTimeout(kill);
+      conn.authed = true; conn.role = 'driver'; conn.token = d.token; remoteConn = conn; clearTimeout(kill);
+      want = 'none'; phoneTo = null;
       conn.send({ t: 'ok' });
+      announceSources();
       setRemoteStatus('Remote: ' + dev.name + ' connected', true);
       log('Remote driver connected: ' + dev.name);
+      return;
+    }
+    if (conn.role === 'camera') {
+      if (conn === cameraConn && d.t === 'cam') { conn.live = !!d.on; announceSources(); applyWant(); }
       return;
     }
     if (conn !== remoteConn) return;
@@ -469,12 +548,19 @@ function onRemoteConn(conn) {
     } else if (d.t === 'color' && !remotePaused) nextColor();
     else if (d.t === 'stop') stopNow();
     else if (d.t === 'aim' && !remotePaused) { resetAim(); aimOffset = 0; }
+    else if (d.t === 'want') { want = (d.src === 'host' || d.src === 'phone') ? d.src : 'none'; applyWant(); }
   });
   conn.on('close', () => {
     clearTimeout(kill);
+    if (conn === cameraConn) {
+      cameraConn = null; phoneTo = null;
+      announceSources(); applyWant();
+      log('Camera phone left.');
+    }
     if (remoteConn === conn) {
-      remote = null; remoteConn = null;
+      remote = null; remoteConn = null; want = 'none';
       stopNow();
+      applyWant(); hideFace();
       setRemoteStatus('Remote: waiting for driver', false);
       log('Remote driver left.');
     }
@@ -503,11 +589,33 @@ function startRemote() {
       setTimeout(() => { if (wantRemote && !peer) startRemote(); }, 3000);
       return;
     }
+    if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type) && wantRemote) {
+      // The free matchmaking server hiccuped: keep trying instead of giving up.
+      setRemoteStatus('Remote: reconnecting ...', false);
+      log('Remote server dropped (' + e.type + '), retrying ...');
+      setTimeout(() => {
+        if (!wantRemote) return;
+        try { if (peer && !peer.destroyed) { peer.reconnect(); return; } } catch (x) {}
+        peer = null; startRemote();
+      }, 4000);
+      return;
+    }
     log('Remote error: ' + errText(e));
     setRemoteStatus('Remote error', false);
   });
   peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });   // lost the matchmaking server
   peer.on('connection', onRemoteConn);
+  peer.on('call', call => {                       // the driver sharing his camera
+    if (!(remoteConn && remoteConn.open && call.peer === remoteConn.peer)) { call.close(); return; }
+    call.answer();
+    call.on('stream', st => {
+      $('faceVideo').srcObject = st;
+      $('faceName').textContent = remoteConn ? remoteConn.devName || '' : '';
+      $('facePanel').style.display = '';
+      try { $('faceVideo').play(); } catch (e) {}
+    });
+    call.on('close', hideFace);
+  });
 }
 
 function startPairing() {

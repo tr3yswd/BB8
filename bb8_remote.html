@@ -16,11 +16,14 @@
   button { background:#4aa8e0; color:#fff; border:0; border-radius:999px; padding:12px 22px; font-size:1rem; font-weight:600; }
   button.stop { background:#c94a8a; }
   button.sm { padding:10px 16px; font-size:.9rem; background:#335a8a; }
+  button.sm.on { background:#1d6b3a; }
   button:disabled { opacity:.4; }
   #status { padding:4px 12px; border-radius:999px; background:#333; font-size:.9rem; }
   #status.ok { background:#1d6b3a; }
   .stick { width:160px; height:160px; border:2px solid #4aa8e0; border-radius:50%; position:relative; background:#000; touch-action:none; }
   .stick i { position:absolute; width:32px; height:32px; border-radius:50%; background:#c94a8a; left:64px; top:64px; pointer-events:none; }
+  #viewBox { display:none; margin-bottom:12px; }
+  #view { width:100%; border-radius:12px; background:#000; max-height:45vh; }
   p.hint { color:#999; font-size:.85rem; line-height:1.4; }
   pre { background:#000; border:1px solid #333; border-radius:8px; padding:10px; height:110px; overflow:auto; font-size:.8rem; white-space:pre-wrap; }
 </style>
@@ -34,6 +37,19 @@
 </div>
 <p class="hint" id="pairedInfo"></p>
 
+<div id="viewBox">
+  <video id="view" autoplay playsinline></video>
+  <div class="hint" id="viewInfo"></div>
+</div>
+
+<div class="row">
+  <span style="color:#bbb;font-size:.9rem">Watch:</span>
+  <button class="sm" id="srcNone">Off</button>
+  <button class="sm" id="srcHost" disabled>iPad camera</button>
+  <button class="sm" id="srcPhone" disabled>Camera phone</button>
+  <button class="sm" id="myCam" disabled>Share my camera</button>
+</div>
+
 <div class="row">
   <div class="stick" id="pad"><i id="dot"></i></div>
   <div class="row" style="flex-direction:column;align-items:flex-start;margin:0">
@@ -46,7 +62,7 @@
 <p class="hint">
   Use a game controller or drag in the circle. Controller: left stick drive, right stick left/right aim,
   RT boost, A color, B stop, X reset aim. The robot halts by itself if the connection goes quiet.
-  Stay on a video call with the person at the robot so you can see it.
+  Video buttons turn on only when the person at the robot has a camera running.
 </p>
 
 <h2>Pair this device (one time)</h2>
@@ -77,20 +93,86 @@ let peer = null, conn = null, authed = false, want = false, retryTimer = null;
 let touch = { x: 0, y: 0, on: false };
 let prevButtons = [];
 
+// video state
+let sources = { host: false, phone: false };
+let wantSrc = 'none', phoneId = null, myStream = null, myCall = null;
+
 function setStatus(t, ok) { $('status').textContent = t; $('status').className = ok ? 'ok' : ''; }
 function refreshUI() {
   $('pairedInfo').textContent = pairing ? 'This device is paired with a robot.' : 'Not paired yet. Use "Pair this device" below.';
   $('connect').disabled = !pairing;
   $('forget').disabled = !pairing;
   $('connect').textContent = want ? 'Disconnect' : 'Connect';
+  renderVideoButtons();
 }
 
+// ---------------- video ----------------
+function renderVideoButtons() {
+  $('srcHost').disabled = !(authed && sources.host);
+  $('srcPhone').disabled = !(authed && sources.phone);
+  $('myCam').disabled = !authed;
+  $('srcNone').classList.toggle('on', wantSrc === 'none');
+  $('srcHost').classList.toggle('on', wantSrc === 'host');
+  $('srcPhone').classList.toggle('on', wantSrc === 'phone');
+  $('myCam').classList.toggle('on', !!myStream);
+  $('myCam').textContent = myStream ? 'Stop my camera' : 'Share my camera';
+}
+function hideView() { $('viewBox').style.display = 'none'; $('view').srcObject = null; }
+function setSrc(s) {
+  wantSrc = s;
+  if (s === 'none') hideView();
+  send({ t: 'want', src: s });
+  renderVideoButtons();
+}
+$('srcNone').onclick = () => setSrc('none');
+$('srcHost').onclick = () => setSrc('host');
+$('srcPhone').onclick = () => setSrc('phone');
+$('view').onclick = () => { $('view').muted = false; try { $('view').play(); } catch (e) {} };
+
+function showStream(st, label) {
+  const v = $('view');
+  v.srcObject = st;
+  $('viewInfo').textContent = label;
+  $('viewBox').style.display = '';
+  v.play().catch(() => { v.muted = true; v.play().catch(() => {}); $('viewInfo').textContent = label + ' (tap the video for sound)'; });
+}
+
+function callHost() {
+  if (!(peer && authed && myStream)) return;
+  if (myCall) { try { myCall.close(); } catch (e) {} }
+  myCall = peer.call(pairing.hostId, myStream);
+}
+async function toggleMyCam() {
+  if (myStream) {
+    myStream.getTracks().forEach(t => t.stop());
+    myStream = null;
+    if (myCall) { try { myCall.close(); } catch (e) {} myCall = null; }
+    renderVideoButtons();
+    return;
+  }
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { log('This browser cannot use the camera.'); return; }
+  try {
+    myStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 24 } },
+      audio: { echoCancellation: true },
+    });
+  } catch (e) { log('Camera: ' + errText(e)); return; }
+  renderVideoButtons();
+  callHost();
+}
+$('myCam').onclick = toggleMyCam;
+
+// ---------------- connection ----------------
 function teardown() {
   clearTimeout(retryTimer);
   authed = false;
+  sources = { host: false, phone: false };
+  myCall = null;
   if (conn) { try { conn.close(); } catch (e) {} }
   if (peer) { try { peer.destroy(); } catch (e) {} }
   conn = peer = null;
+  hideView();
+  renderVideoButtons();
 }
 
 function scheduleRetry() {
@@ -119,14 +201,30 @@ function openLink() {
   p.on('disconnected', () => {
     if (p === peer && conn && conn.open) { try { p.reconnect(); } catch (x) {} }
   });
+  // Video arriving from the robot's iPad or from the camera phone. Only accept known senders.
+  p.on('call', call => {
+    if (!(call.peer === pairing.hostId || (phoneId && call.peer === phoneId))) { call.close(); return; }
+    call.answer();
+    call.on('stream', st => showStream(st, call.peer === pairing.hostId ? 'iPad camera' : 'Camera phone'));
+    call.on('close', () => { if (wantSrc === 'none') hideView(); });
+  });
   p.on('open', () => {
     if (p !== peer) return;
     const c = conn = p.connect(pairing.hostId, { reliable: true });
     c.on('open', () => c.send({ t: 'hello', token: pairing.token }));
     c.on('data', d => {
       if (!d) return;
-      if (d.t === 'ok') { authed = true; setStatus('Connected', true); log('Connected.'); }
-      else if (d.t === 'denied') {
+      if (d.t === 'ok') {
+        authed = true; setStatus('Connected', true); log('Connected.');
+        renderVideoButtons();
+        send({ t: 'want', src: wantSrc });
+        callHost();
+      } else if (d.t === 'sources') {
+        sources = { host: !!d.host, phone: !!d.phone };
+        renderVideoButtons();
+      } else if (d.t === 'phoneId') {
+        phoneId = String(d.peerId || '');
+      } else if (d.t === 'denied') {
         want = false; pairing = null; store.set('bb8Pairing', null);
         teardown(); setStatus('Not connected'); refreshUI();
         log('The robot no longer recognizes this device. Pair again.');
@@ -135,6 +233,7 @@ function openLink() {
     c.on('close', () => {
       if (c !== conn) return;
       authed = false;
+      renderVideoButtons();
       log('Connection closed.');
       scheduleRetry();
     });
@@ -147,7 +246,7 @@ function disconnectNow() {
 }
 $('connect').onclick = () => { if (want) disconnectNow(); else connectNow(); };
 
-// ---- one-time pairing ----
+// ---------------- one-time pairing ----------------
 $('pair').onclick = () => {
   const code = $('code').value.trim().toUpperCase();
   const name = $('myname').value.trim() || 'Driver';
@@ -179,7 +278,7 @@ $('forget').onclick = () => {
   setStatus('Not connected'); refreshUI(); log('Pairing removed from this device.');
 };
 
-// ---- sending ----
+// ---------------- sending ----------------
 function send(obj) {
   if (!(conn && conn.open && authed)) return;
   if (obj.t === 'in' && conn.dataChannel && conn.dataChannel.bufferedAmount > 2000) return;   // don't queue stale input
