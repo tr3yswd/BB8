@@ -75,8 +75,10 @@
 </div>
 <div class="row">
   <button class="sm" id="hostCamBtn">Share iPad camera</button>
+  <button class="sm" id="flipCamBtn">Camera: back (tap to switch)</button>
   <span id="camInfo" style="color:#999;font-size:.9rem">Camera off</span>
 </div>
+<video id="hostPreview" autoplay playsinline muted style="display:none;width:160px;border-radius:10px;background:#000;margin-bottom:12px"></video>
 <div id="facePanel" style="display:none;margin-bottom:12px">
   <video id="faceVideo" autoplay playsinline style="width:100%;max-width:320px;border-radius:12px;background:#000"></video>
   <div class="hint" id="faceName"></div>
@@ -491,26 +493,55 @@ function applyWant() {
   }
 }
 
-async function toggleHostCam() {
-  if (hostStream) {
-    hostStream.getTracks().forEach(t => t.stop());
-    hostStream = null;
-    $('hostCamBtn').textContent = 'Share iPad camera';
-    $('camInfo').textContent = 'Camera off';
-    applyWant(); announceSources();
-    return;
-  }
-  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { log('This browser cannot use the camera.'); return; }
+let hostFacing = 'environment';   // 'environment' = back camera, 'user' = front camera
+const facingName = () => hostFacing === 'user' ? 'front' : 'back';
+
+function showHostCamState() {
+  $('hostCamBtn').textContent = hostStream ? 'Stop iPad camera' : 'Share iPad camera';
+  $('flipCamBtn').textContent = 'Camera: ' + facingName() + ' (tap to switch)';
+  $('camInfo').textContent = hostStream ? 'Camera on (' + facingName() + ')' : 'Camera off';
+  const pv = $('hostPreview');
+  pv.style.display = hostStream ? '' : 'none';
+  pv.srcObject = hostStream;
+}
+
+async function startHostCam() {
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { log('This browser cannot use the camera.'); return false; }
+  let st;
   try {
-    hostStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
+    st = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: hostFacing, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
       audio: { echoCancellation: true },
     });
-  } catch (e) { log('Camera: ' + errText(e)); return; }
-  $('hostCamBtn').textContent = 'Stop iPad camera';
-  $('camInfo').textContent = 'Camera on (back camera)';
+  } catch (e) { log('Camera: ' + errText(e)); return false; }
+  const old = hostStream;
+  hostStream = st;
+  if (old) old.getTracks().forEach(t => t.stop());
+  // A running call keeps the old tracks, so end it; applyWant() starts a fresh one with the new camera.
+  if (hostCall) { try { hostCall.close(); } catch (e) {} hostCall = null; }
+  showHostCamState();
+  applyWant(); announceSources();
+  return true;
+}
+
+function stopHostCam() {
+  if (hostStream) hostStream.getTracks().forEach(t => t.stop());
+  hostStream = null;
+  showHostCamState();
   applyWant(); announceSources();
 }
+
+async function toggleHostCam() { if (hostStream) stopHostCam(); else await startHostCam(); }
+async function flipHostCam() {
+  const prev = hostFacing;
+  hostFacing = hostFacing === 'user' ? 'environment' : 'user';
+  if (hostStream) {
+    const ok = await startHostCam();
+    if (!ok) hostFacing = prev;      // keep the old camera running if the switch failed
+  }
+  showHostCamState();
+}
+$('flipCamBtn').onclick = flipHostCam;
 $('hostCamBtn').onclick = toggleHostCam;
 
 function onRemoteConn(conn) {
