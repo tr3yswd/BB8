@@ -53,7 +53,18 @@
   RT: boost (otherwise 50% speed cap) &middot; A: next LED color &middot; B: stop &middot;
   X: reset aim &middot; D-pad left/right: nudge aim offset. Press any controller button once so the browser sees it.
 </p>
+<div class="row">
+  <button id="remoteBtn">Allow remote driver</button>
+  <button id="pauseBtn" disabled>Pause remote</button>
+  <span id="remoteStatus" style="color:#999;font-size:.9rem">Remote: off</span>
+</div>
+<p class="hint" id="remoteHelp" style="display:none">
+  Tell your remote driver this code, then have them open the remote page and enter it:
+  <b id="remoteCode" style="font-size:1.4rem;letter-spacing:.15em;color:#eee"></b>
+</p>
+
 <pre id="log"></pre>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 
 <script>
 // ---- Sphero V2 BLE protocol constants (BB-8 firmware with API v2) ----
@@ -263,27 +274,41 @@ function getPad() {
   return null;
 }
 
+let remote = null, remotePaused = false, remoteWasLive = false;
+
+function nextColor() {
+  colorIdx = (colorIdx + 1) % COLORS.length; setColor(COLORS[colorIdx]);
+  $('swatch').style.background = `rgb(${COLORS[colorIdx]})`;
+}
+
 function tick() {
   const g = getPad();
-  if (!g) return;
-  const btn = i => (g.buttons[i] && g.buttons[i].pressed) || false;
-  const pressed = i => btn(i) && !prevButtons[i];
+  const remoteLive = !!remote && !remotePaused && performance.now() - remote.t < 600;
+  if (!g && !remoteLive && !remoteWasLive) return;
 
-  if (pressed(0)) { colorIdx = (colorIdx + 1) % COLORS.length; setColor(COLORS[colorIdx]);
-                    $('swatch').style.background = `rgb(${COLORS[colorIdx]})`; }
-  if (pressed(1)) stopNow();
-  if (pressed(2)) { resetAim(); aimOffset = 0; }
-  if (btn(14)) aimOffset = (aimOffset + 357) % 360;   // d-pad left
-  if (btn(15)) aimOffset = (aimOffset + 3) % 360;     // d-pad right
-  prevButtons = g.buttons.map(b => b.pressed);
+  let x = 0, y = 0, rx = 0, boost = false;
+  if (g) {
+    const btn = i => (g.buttons[i] && g.buttons[i].pressed) || false;
+    const pressed = i => btn(i) && !prevButtons[i];
+    if (pressed(0)) nextColor();
+    if (pressed(1)) stopNow();
+    if (pressed(2)) { resetAim(); aimOffset = 0; }
+    if (btn(14)) aimOffset = (aimOffset + 357) % 360;   // d-pad left
+    if (btn(15)) aimOffset = (aimOffset + 3) % 360;     // d-pad right
+    prevButtons = g.buttons.map(b => b.pressed);
+    x = g.axes[0] || 0; y = g.axes[1] || 0; rx = g.axes[2] || 0;
+    boost = !!(g.buttons[7] && g.buttons[7].value > 0.5);
+  }
+  // Local stick always wins; otherwise use the remote driver's input.
+  if (remoteLive && Math.hypot(x, y) < DEADZONE) {
+    x = remote.x; y = remote.y; rx = remote.rx; boost = remote.boost;
+  }
+  remoteWasLive = remoteLive;
 
-  let x = g.axes[0] || 0, y = g.axes[1] || 0;
   const mag = Math.min(1, Math.hypot(x, y));
   if (mag < DEADZONE) { x = 0; y = 0; }
-  const rx = g.axes[2] || 0;
   if (Math.abs(rx) > DEADZONE) aimOffset = (aimOffset + rx * 4 + 360) % 360;
 
-  const boost = g.buttons[7] && g.buttons[7].value > 0.5;
   const maxSpeed = boost ? BOOST_MAX : NORMAL_MAX;
   let speed = 0, heading = lastHeading;
   if (mag >= DEADZONE) {
@@ -321,6 +346,70 @@ for (const t of ['keydown', 'keyup', 'keypress'])
 window.addEventListener('scroll', () => window.scrollTo(0, 0));
 // Don't leave a button focused: a controller "A"/Enter press would re-click it.
 document.addEventListener('click', e => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
+
+// ---- Remote driver (peer-to-peer over the internet via PeerJS) ----
+let peer = null, remoteConn = null;
+const clamp = v => Math.max(-1, Math.min(1, Number(v) || 0));
+
+function setRemoteStatus(t, ok) {
+  $('remoteStatus').textContent = t;
+  $('remoteStatus').style.color = ok ? '#4c4' : '#999';
+}
+
+function stopRemote() {
+  if (remoteConn) { try { remoteConn.close(); } catch (e) {} }
+  if (peer) { try { peer.destroy(); } catch (e) {} }
+  peer = remoteConn = remote = null;
+  $('remoteBtn').textContent = 'Allow remote driver';
+  $('pauseBtn').disabled = true;
+  $('remoteHelp').style.display = 'none';
+  setRemoteStatus('Remote: off', false);
+}
+
+function startRemote() {
+  if (typeof Peer === 'undefined') { log('Remote driving needs the PeerJS library, which did not load.'); return; }
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  const rnd = crypto.getRandomValues(new Uint8Array(6));
+  for (const r of rnd) code += alphabet[r % alphabet.length];
+  peer = new Peer('bb8-' + code);
+  setRemoteStatus('Remote: starting ...', false);
+  peer.on('open', () => {
+    $('remoteCode').textContent = code;
+    $('remoteHelp').style.display = '';
+    $('remoteBtn').textContent = 'Stop remote';
+    $('pauseBtn').disabled = false;
+    setRemoteStatus('Remote: waiting for driver', false);
+    log('Remote code: ' + code);
+  });
+  peer.on('error', e => { log('Remote error: ' + errText(e)); setRemoteStatus('Remote error', false); });
+  peer.on('connection', conn => {
+    if (remoteConn && remoteConn.open) { conn.close(); return; }       // one driver at a time
+    remoteConn = conn;
+    conn.on('open', () => { setRemoteStatus('Remote: driver connected', true); log('Remote driver connected.'); });
+    conn.on('data', d => {
+      if (!d || typeof d !== 'object') return;
+      if (d.t === 'in') {
+        remote = { x: clamp(d.x), y: clamp(d.y), rx: clamp(d.rx), boost: !!d.boost, t: performance.now() };
+      } else if (d.t === 'color' && !remotePaused) nextColor();
+      else if (d.t === 'stop') stopNow();
+      else if (d.t === 'aim' && !remotePaused) { resetAim(); aimOffset = 0; }
+    });
+    conn.on('close', () => {
+      remote = null; remoteConn = null;
+      stopNow();
+      setRemoteStatus('Remote: waiting for driver', false);
+      log('Remote driver left.');
+    });
+  });
+}
+
+$('remoteBtn').onclick = () => { if (peer) stopRemote(); else startRemote(); };
+$('pauseBtn').onclick = () => {
+  remotePaused = !remotePaused;
+  $('pauseBtn').textContent = remotePaused ? 'Resume remote' : 'Pause remote';
+  if (remotePaused) stopNow();
+};
 
 setInterval(tick, 50);
 window.addEventListener('gamepadconnected', e => log('Controller: ' + e.gamepad.id));
