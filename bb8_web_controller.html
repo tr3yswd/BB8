@@ -17,8 +17,10 @@
   button:disabled { opacity:.4; }
   #status { padding:4px 12px; border-radius:999px; background:#333; font-size:.9rem; }
   #status.ok { background:#1d6b3a; }
-  .stick { width:120px; height:120px; border:2px solid #4aa8e0; border-radius:50%; position:relative; background:#000; }
-  .stick i { position:absolute; width:24px; height:24px; border-radius:50%; background:#c94a8a; left:48px; top:48px; }
+  .stick { width:160px; height:160px; border:2px solid #4aa8e0; border-radius:50%; position:relative; background:#000; touch-action:none; }
+  .stick i { position:absolute; width:32px; height:32px; border-radius:50%; background:#c94a8a; left:64px; top:64px; pointer-events:none; }
+  button.sm { padding:10px 16px; font-size:.95rem; background:#2d6f99; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
+  button.on { background:#c94a8a; }
   #swatch { width:28px; height:28px; border-radius:50%; background:#fff; border:2px solid #555; }
   pre { background:#000; border:1px solid #333; border-radius:8px; padding:10px; height:150px; overflow:auto; font-size:.8rem; white-space:pre-wrap; }
   p.hint { color:#999; font-size:.85rem; line-height:1.4; }
@@ -46,6 +48,14 @@
 <div class="row">
   <button class="stop" id="stop" disabled>Stop</button>
   <button id="test" disabled>Test robot</button>
+</div>
+
+<div class="row">
+  <button class="sm" id="tColor">Color</button>
+  <button class="sm" id="tAim">Reset aim</button>
+  <button class="sm" id="tLeft">Aim &#9664;</button>
+  <button class="sm" id="tRight">Aim &#9654;</button>
+  <button class="sm" id="tBoost">Boost: off</button>
 </div>
 
 <p class="hint">
@@ -276,6 +286,34 @@ function getPad() {
 
 let remote = null, remotePaused = false, remoteWasLive = false;
 
+// ---- On-screen touch controls (used when no controller is driving) ----
+let touch = { x: 0, y: 0, on: false }, held = { l: false, r: false }, touchBoost = false, touchWasActive = false;
+const stickEl = $('dot').parentElement;
+function touchMove(e) {
+  const r = stickEl.getBoundingClientRect();
+  const x = ((e.clientX - r.left) / r.width - 0.5) * 2;
+  const y = ((e.clientY - r.top) / r.height - 0.5) * 2;
+  const m = Math.max(1, Math.hypot(x, y));
+  touch.x = x / m; touch.y = y / m;
+}
+stickEl.addEventListener('pointerdown', e => { stickEl.setPointerCapture(e.pointerId); touch.on = true; touchMove(e); });
+stickEl.addEventListener('pointermove', e => { if (touch.on) touchMove(e); });
+for (const t of ['pointerup', 'pointercancel', 'lostpointercapture'])
+  stickEl.addEventListener(t, () => { touch.on = false; touch.x = touch.y = 0; });
+const holdBtn = (id, key) => {
+  const el = $(id);
+  el.addEventListener('pointerdown', e => { e.preventDefault(); held[key] = true; });
+  for (const t of ['pointerup', 'pointercancel', 'pointerleave']) el.addEventListener(t, () => { held[key] = false; });
+};
+holdBtn('tLeft', 'l'); holdBtn('tRight', 'r');
+$('tColor').onclick = () => nextColor();
+$('tAim').onclick = () => { resetAim(); aimOffset = 0; };
+$('tBoost').onclick = () => {
+  touchBoost = !touchBoost;
+  $('tBoost').textContent = 'Boost: ' + (touchBoost ? 'on' : 'off');
+  $('tBoost').classList.toggle('on', touchBoost);
+};
+
 function nextColor() {
   colorIdx = (colorIdx + 1) % COLORS.length; setColor(COLORS[colorIdx]);
   $('swatch').style.background = `rgb(${COLORS[colorIdx]})`;
@@ -284,7 +322,10 @@ function nextColor() {
 function tick() {
   const g = getPad();
   const remoteLive = !!remote && !remotePaused && performance.now() - remote.t < 600;
-  if (!g && !remoteLive && !remoteWasLive) return;
+  const touchActive = touch.on || held.l || held.r;
+  if (!g && !remoteLive && !remoteWasLive && !touchActive && !touchWasActive) return;
+  if (held.l) aimOffset = (aimOffset + 357) % 360;
+  if (held.r) aimOffset = (aimOffset + 3) % 360;
 
   let x = 0, y = 0, rx = 0, boost = false;
   if (g) {
@@ -304,6 +345,10 @@ function tick() {
     x = remote.x; y = remote.y; rx = remote.rx; boost = remote.boost;
   }
   remoteWasLive = remoteLive;
+  // The on-screen stick beats the remote driver but not a physical controller stick.
+  if (touch.on && Math.hypot(x, y) < DEADZONE) { x = touch.x; y = touch.y; }
+  if (touchBoost) boost = true;
+  touchWasActive = touchActive;
 
   const mag = Math.min(1, Math.hypot(x, y));
   if (mag < DEADZONE) { x = 0; y = 0; }
@@ -318,8 +363,8 @@ function tick() {
   }
 
   // UI
-  $('dot').style.left = (48 + x * 48) + 'px';
-  $('dot').style.top  = (48 + y * 48) + 'px';
+  $('dot').style.left = (64 + x * 64) + 'px';
+  $('dot').style.top  = (64 + y * 64) + 'px';
   $('spd').textContent = speed;
   $('hdg').textContent = heading;
   $('off').textContent = Math.round(aimOffset);
